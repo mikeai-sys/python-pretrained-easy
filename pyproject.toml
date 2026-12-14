@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ppte"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python Pretraining Easy — a local, GPU-trained self-improving AI toolkit"
 requires-python = ">=3.10"
 dependencies = [

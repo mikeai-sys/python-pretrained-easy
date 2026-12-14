@@ -5,14 +5,17 @@
 // Cross-platform setup for the Python CLI:
 //   1. Find a Python 3.10+ interpreter (venv on Windows, else system python3).
 //   2. Create an isolated venv inside the package.
-//   3. Detect hardware: NVIDIA GPU (nvidia-smi) -> CUDA torch;
-//      Apple Silicon/Intel Mac -> MPS/CPU torch; else CPU torch.
-//   4. pip install the project + GPU/CPU-appropriate torch.
+//   3. Ask the data purpose:
+//        - "collect data"  -> base deps only (search/crawl/fetch/render; lightweight)
+//        - "AI training"   -> base + torch + transformers/trl/peft/datasets/accelerate
+//      (PPTte_PROFILE env overrides the prompt for non-interactive/CI use.)
+//   4. Detect hardware for torch: NVIDIA GPU (nvidia-smi) -> CUDA wheels;
+//      Apple Silicon/Intel Mac -> MPS/CPU; else CPU.
 //
 // Skips silently if the venv already exists and ppte is importable (fast
 // reinstall / node_modules cache).
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,13 +78,13 @@ function hasNvidiaGpu() {
   return which("nvidia-smi");
 }
 
+// Returns the PyTorch wheel index URL for CUDA (x64 Linux/Windows w/ NVIDIA GPU),
+// or null for CPU / macOS (PyPI torch already ships MPS support).
 function torchIndex(platform, arch, gpu) {
-  // CUDA wheels are only published for x64 on Linux/Windows.
   if (gpu && arch === "x64" && (platform === "linux" || platform === "win32")) {
-    return "--index-url https://download.pytorch.org/whl/cu121";
+    return "https://download.pytorch.org/whl/cu121";
   }
-  // macOS + Apple Silicon: the default PyPI torch ships MPS support.
-  return null; // plain `pip install torch`
+  return null;
 }
 
 const baseReqs = [
@@ -103,7 +106,6 @@ console.log("[ppte] bootstrapping (first install only) ...");
 let python = findPython();
 if (!python) {
   console.log("[ppte] no python found; attempting to install ...");
-  const { spawnSync } = await import("node:child_process");
   spawnSync(process.execPath, [join(here, "install-python.mjs")], { stdio: "inherit" });
   python = findPython();
 }
@@ -157,85 +159,87 @@ if (!venvUsable()) {
   console.log("[ppte] created venv");
 }
 
-// Determine hardware / torch index.
+// Hardware detection (for torch wheels).
 const platform = os.platform();
 const arch = os.arch();
 const gpu = hasNvidiaGpu();
-console.log(
-  `[ppte] platform=${platform} arch=${arch} nvidia_gpu=${gpu ? "yes" : "no"}`
-);
-const idx = torchIndex(platform, arch, gpu);
-if (idx) console.log(`[ppte] torch index: ${idx}`);
+const cudaIndex = torchIndex(platform, arch, gpu);
+console.log(`[ppte] platform=${platform} arch=${arch} nvidia_gpu=${gpu ? "yes" : "no"}`);
+if (cudaIndex) console.log(`[ppte] torch index: ${cudaIndex}`);
 
-// Check free disk space (GB).
-function freeGb() {
-  const r = spawnSync("python3", [
-    "-c",
-    "import os; s=os.statvfs(os.getcwd()); print(s.f_bavail*s.f_frsize//2**30)",
-  ]);
-  if (r.status !== 0) return null;
-  const n = Number(String(r.stdout).trim());
-  return Number.isFinite(n) ? n : null;
+// --- Data purpose: collect (lightweight) vs AI training (full ML stack) ------
+function normalizeProfile(s) {
+  const v = String(s || "").trim().toLowerCase();
+  if (["train", "ai", "training", "ml", "yes", "y"].includes(v)) return "train";
+  if (["collect", "data", "collect-data", "collectdata"].includes(v)) return "collect";
+  return null;
 }
 
-// Install plan:
-//   base deps  - always (small, ~20 MB, needed by every command incl. --help)
-//   ML deps    - only when >= 4 GB free (torch/transformers need ~3-4 GB);
-//                otherwise deferred to `ppte install txt`
-const free = freeGb();
-console.log(`[ppte] free disk: ${free === null ? "unknown" : `~${free} GB`}`);
+const PROFILE_PROMPT =
+  "\n[ppte] What's your data purpose?\n" +
+  "       1) Just collect data  - lightweight (search/crawl/fetch/render); no ML stack\n" +
+  "       2) AI training        - also installs torch + transformers/trl/peft (run/train/img; ~3-4 GB)\n" +
+  "       Enter 1 or 2 [default 1]: ";
+
+async function resolveProfile() {
+  // Env override first (works in non-interactive / CI).
+  const fromEnv = normalizeProfile(process.env.PPTE_PROFILE);
+  if (fromEnv) return fromEnv;
+  // Prompt only on a real terminal; otherwise stay lightweight by default so a
+  // silent npm postinstall never triggers a multi-GB download.
+  const tty = process.stdin.isTTY && process.env.npm_config_loglevel !== "silent";
+  if (!tty) return "collect";
+  process.stdout.write(PROFILE_PROMPT);
+  const line = (await readLine()) ?? "";
+  const v = line.trim();
+  return v === "2" || normalizeProfile(v) === "train" ? "train" : "collect";
+}
+
+const profile = await resolveProfile();
+const wantMl = profile === "train";
+// Record the mode so re-bootstraps/reinstalls know it (no re-prompt).
+try {
+  writeFileSync(join(venvDir, "ppte-profile"), profile + "\n");
+} catch {
+  /* best effort */
+}
+console.log(
+  wantMl
+    ? "[ppte] purpose: AI training (torch + ML toolchain will be installed)"
+    : "[ppte] purpose: collect data (lightweight). Add the ML stack later: `ppte install txt`"
+);
 
 console.log("[ppte] installing base dependencies ...");
 run(venvPip, ["install", "--upgrade", "pip", "--quiet"]);
 run(venvPip, ["install", "--quiet", ...baseReqs]);
 
-const installMl = free !== null && free >= 4;
-let installedMl = installMl;
-if (installMl) {
-  console.log("[ppte] installing ML toolchain (torch, transformers, trl, ...) ...");
-  const args = ["install", "--quiet", ...mlReqs];
-  if (idx) args.push(idx);
-  run(venvPip, args);
-} else {
-  // Ask the user directly when we're on a real terminal (not a silent npm
-  // postinstall) so they can opt into the full install in one go.
-  const why = free === null ? "(free space unknown)" : `(need ~4 GB, have ~${free} GB)`;
-  const tty = process.stdin.isTTY && process.env.npm_config_loglevel !== "silent";
-  let answer = "n";
-  if (tty) {
-    process.stdout.write(
-      `[ppte] SKIPPED ML toolchain ${why}. It enables run/train/rag/img.\n` +
-        `[ppte] Install it now? [y/N] `
-    );
-    const line = (await readLine()) ?? "";
-    answer = line.trim().toLowerCase();
-  } else {
-    console.log(
-      `[ppte] SKIPPED ML toolchain ${why}. ` +
-        "Base commands work now; run `ppte install torch` when you have disk space."
-    );
-  }
-  if (answer === "y" || answer === "yes") {
-    console.log("[ppte] installing ML toolchain (torch, transformers, trl, ...) ...");
-    const args = ["install", "--quiet", ...mlReqs];
-    if (idx) args.push(idx);
-    run(venvPip, args);
-    installedMl = true;
-  }
+let installedMl = false;
+if (wantMl) {
+  // torch FIRST, from the CUDA index when applicable (--index-url applies only
+  // to torch; the torch index does not host transformers/trl). Then the rest
+  // from PyPI so torch isn't re-resolved to a CPU build.
+  console.log("[ppte] installing torch ...");
+  const torchArgs = ["install", "--quiet", "torch"];
+  if (cudaIndex) torchArgs.push("--index-url", cudaIndex);
+  run(venvPip, torchArgs);
+
+  console.log("[ppte] installing ML toolchain (transformers, trl, peft, datasets, accelerate) ...");
+  run(venvPip, ["install", "--quiet", ...mlReqs]);
+  installedMl = true;
 }
 
-// After a fresh bootstrap, always tell the user about torch so no tool fails
-// later with a confusing ModuleNotFoundError.
+// Make the outcome explicit so no tool later fails with a confusing error.
 if (installedMl) {
   console.log(
-    "\n[ppte] INSTALL COMPLETE. The ML toolchain (torch) is installed — all tools work.\n"
+    "\n[ppte] INSTALL COMPLETE. The ML toolchain (torch) is installed - all tools work (run/train/rag/img included).\n"
   );
 } else {
   console.log(
-    "\n[ppte] NOTE: to use ALL tools without failures (run, train, rag --summarize, img, ...)\n" +
-      "       you need to install torch. Do:  ppte install torch\n" +
-      "       (or `ppte install txt` for the full LLM stack, `ppte install img` for images).\n" +
-      "       Base tools (--help, crawl --raw, render, links, config) work without it.\n"
+    "\n[ppte] INSTALL COMPLETE (DATA COLLECTION mode). search/crawl/fetch/render/links work.\n" +
+      "       To enable AI training tools (run/train/rag --summarize/img), install the ML stack:\n" +
+      "         ppte install torch     (torch only)\n" +
+      "         ppte install txt       (torch + transformers/trl/peft/datasets)\n" +
+      "         ppte install img       (+ diffusers/torchvision for images)\n"
   );
 }
 

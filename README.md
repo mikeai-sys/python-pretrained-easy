@@ -55,6 +55,8 @@ After installing, verify it works:
 ppte --help
 ```
 
+> **Choose your data purpose.** On first install, `ppte` asks: **1) Just collect data** (lightweight — search/crawl/fetch/render/links, no ML stack) or **2) AI training** (also installs torch + transformers/trl/peft/datasets, enabling `run`/`train`/`rag --summarize`/`img`; ~3–4 GB). Non-interactive/CI installs default to the lightweight option; force one with `PPTte_PROFILE=collect` or `PPTte_PROFILE=train`. Add the ML stack later anytime with `ppte install txt`.
+
 > **Note on npm scripts warnings.** Newer npm versions block postinstall scripts by
 > default. You may see `warn install-scripts ... blocked`. This is fine — the first
 > `ppte` command will auto-bootstrap the environment. To run the setup during install
