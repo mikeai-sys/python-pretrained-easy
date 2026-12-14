@@ -1,0 +1,20 @@
+# Read the documentation before extending the defaults:
+# https://docs.searxng.org/admin/settings/
+
+use_default_settings: true
+
+server:
+  # Local dev instance key — SearXNG hard-fails on the "ultrasecretkey" default,
+  # so this MUST be set to something else before `docker compose up`.
+  secret_key: "ppte-local-dev-change-me-9f3a1c7b"
+  image_proxy: true
+  # Local-only instance: don't rate-limit our own PPTE client.
+  limiter: false
+  bind_address: "127.0.0.1"
+  port: 8080 # match docker-compose host/container port & PPTE searxng.base_url
+
+search:
+  # "html" is required; "json" enables the API PPTE's searxng provider calls.
+  formats:
+    - html
+    - json

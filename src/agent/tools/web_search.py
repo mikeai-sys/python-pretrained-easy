@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 import urllib.parse
 
@@ -13,7 +14,8 @@ class WebSearch:
     """Web search to seed the crawler.
 
     Providers (set ``tools.web_search.provider``):
-      - duckduckgo : no key, rate-limited (default)
+      - searxng    : self-hosted metasearch, no key (default; run the bundled searxng/)
+      - duckduckgo : no key, rate-limited
       - brave      : needs BRAVE_API_KEY
       - serpapi    : needs SERPAPI_KEY
       - google     : needs GOOGLE_API_KEY + GOOGLE_CSE_ID (Programmable Search)
@@ -24,7 +26,7 @@ class WebSearch:
         self.config = config
         sec = config.raw.get("tools", {}).get("web_search", {})
         # PPTE_SEARCH_PROVIDER (set by `ppte config`) overrides the config choice.
-        self.provider = os.environ.get("PPTE_SEARCH_PROVIDER") or sec.get("provider", "duckduckgo")
+        self.provider = os.environ.get("PPTE_SEARCH_PROVIDER") or sec.get("provider", "searxng")
         self.max_results = sec.get("max_results", 10)
         self.retries = sec.get("retries", 3)
         self.retry_delay = sec.get("retry_delay", 5)
@@ -38,6 +40,12 @@ class WebSearch:
         self.serpapi_key = config.api_key(sec.get("serpapi_api_key_env", "SERPAPI_KEY"))
         self.searlo_url = sl.get("api_url", "https://api.searlo.tech/api/v1")
         self.searlo_key = config.api_key(sl.get("api_key_env", "SEARLO_API_KEY"))
+        # Self-hosted SearXNG metasearch (no API key) — see tools.web_search.searxng.
+        sg = sec.get("searxng", {})
+        self.searxng_url = (sg.get("base_url") or "http://127.0.0.1:8080").rstrip("/")
+        self.searxng_engines = sg.get("engines", "")
+        self.searxng_categories = sg.get("categories", "")
+        self.searxng_language = sg.get("language", "")
         # "html" backend avoids DuckDuckGo's throttled JSON (i.js) endpoint.
         self.backend = sec.get("backend", "html")
 
@@ -53,7 +61,7 @@ class WebSearch:
             except RatelimitException as exc:
                 last = exc
                 if attempt < tries - 1:
-                    print(f"[search] rate-limited, retry {attempt + 1}/{tries} in {delay}s")
+                    print(f"[search] rate-limited, retry {attempt + 1}/{tries} in {delay}s", file=sys.stderr)
                     time.sleep(delay)
         raise last  # type: ignore[misc]
 
@@ -67,6 +75,8 @@ class WebSearch:
         return self._resolve("video", query, max_results or self.max_results)
 
     def _has_key(self, prov: str, kind: str) -> bool:
+        if prov == "searxng":
+            return True  # self-hosted metasearch, no key required
         if prov == "google":
             return kind != "video" and bool(self.google_api_key and self.google_cse_id)
         if prov == "brave":
@@ -82,11 +92,19 @@ class WebSearch:
 
         An explicitly configured keyed provider is tried first; otherwise any
         keyed provider with keys is preferred over DuckDuckGo (which rate-limits
-        aggressively from some IPs). DuckDuckGo is always the final fallback.
+        aggressively from some IPs). The zero-cost, self-hosted SearXNG metasearch
+        is used for text/image before DuckDuckGo, which is the final fallback.
+        SearXNG is intentionally skipped for video (its JSON lacks usable thumbs).
         """
+        searx_ok = kind in ("text", "image")
         prefs: list[str] = []
-        if self.provider != "duckduckgo":
+        if self.provider == "searxng" and searx_ok:
+            prefs.append("searxng")
+        elif self.provider not in ("duckduckgo", "searxng"):
             prefs.append(self.provider)
+        # Zero-cost, self-hosted metasearch: preferred fallback for text/image.
+        if searx_ok and "searxng" not in prefs:
+            prefs.append("searxng")
         for p in ("google", "brave", "serpapi", "searlo"):
             if p not in prefs and self._has_key(p, kind):
                 prefs.append(p)
@@ -101,10 +119,12 @@ class WebSearch:
                 return self._dispatch(prov, kind, query, max_results)
             except Exception as exc:  # noqa: BLE001
                 last = exc
-                print(f"[search] {prov} ({kind}) failed: {exc}; falling back")
+                print(f"[search] {prov} ({kind}) failed: {exc}; falling back", file=sys.stderr)
         raise last or RuntimeError("no usable search provider")
 
     def _dispatch(self, prov: str, kind: str, query: str, max_results: int) -> list[dict]:
+        if prov == "searxng":
+            return self._searxng(query, max_results, kind)
         if prov == "duckduckgo":
             if kind == "text":
                 return self._duckduckgo(query, max_results)
@@ -202,6 +222,73 @@ class WebSearch:
             out.append(rec)
         return out
 
+    def _searxng(self, query: str, max_results: int, kind: str = "text") -> list[dict]:
+        """Query a local SearXNG instance's JSON API (no API key).
+
+        Aggregates SearXNG's default engines (Google/Bing/DDG/…) so it costs
+        nothing to call. ``kind`` picks the SearXNG result shape: text maps
+        ``url/title/content``; image maps the direct image (``img_src``) and
+        keeps the source page. Pages through ``pageno`` (deduped) so a large
+        ``max_results`` collects across several result pages. Fails soft (raises)
+        so ``_resolve`` falls back.
+        """
+        import requests
+
+        base: dict[str, object] = {"q": query, "format": "json"}
+        if kind == "image":
+            base["categories"] = self.searxng_categories or "images"
+        elif self.searxng_categories:
+            base["categories"] = self.searxng_categories
+        if self.searxng_engines:
+            base["engines"] = self.searxng_engines
+        if self.searxng_language:
+            base["language"] = self.searxng_language
+
+        out: list[dict] = []
+        seen: set[str] = set()
+        # ~10 results/page; cap pages so we never hammer the instance.
+        max_pages = max(1, min(40, max_results // 10 + 2))
+        page = 1
+        while len(out) < max_results and page <= max_pages:
+            resp = requests.get(
+                f"{self.searxng_url}/search", params={**base, "pageno": page}, timeout=15
+            )
+            resp.raise_for_status()
+            batch = resp.json().get("results") or []
+            if not batch:
+                break
+            added = 0
+            for r in batch:
+                mapped = self._map_searxng_result(r, kind)
+                if mapped and mapped["url"] not in seen:
+                    seen.add(mapped["url"])
+                    out.append(mapped)
+                    added += 1
+                    if len(out) >= max_results:
+                        break
+            if added == 0:  # page fully duplicated / exhausted -> stop paging
+                break
+            page += 1
+        return out[:max_results]
+
+    @staticmethod
+    def _map_searxng_result(r: dict, kind: str) -> dict | None:
+        # Image results carry the direct image in img_src and the hosting page in
+        # url; fall back sensibly if a field is absent. Text results use url.
+        if kind == "image":
+            img = r.get("img_src") or r.get("thumbnail") or r.get("url")
+            if not img:
+                return None
+            return {
+                "title": r.get("title", ""),
+                "url": img,
+                "source": r.get("url", img),
+                "snippet": r.get("content", ""),
+            }
+        if not r.get("url"):
+            return None
+        return {"title": r.get("title", ""), "url": r.get("url"), "snippet": r.get("content", "")}
+
     def _duckduckgo(self, query: str, max_results: int) -> list[dict]:
         try:
             from duckduckgo_search import DDGS
@@ -209,17 +296,28 @@ class WebSearch:
             raise RuntimeError("pip install duckduckgo_search") from e
 
         def _call():
-            out = []
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=max_results):
-                    out.append(
-                        {
-                            "title": r.get("title"),
-                            "url": r.get("href"),
-                            "snippet": r.get("body"),
-                        }
-                    )
-            return out
+            def _fetch(n: int) -> list[dict]:
+                out = []
+                with DDGS() as ddgs:
+                    for r in ddgs.text(query, max_results=n):
+                        out.append(
+                            {
+                                "title": r.get("title"),
+                                "url": r.get("href"),
+                                "snippet": r.get("body"),
+                            }
+                        )
+                return out
+
+            # DDG's inner pager fails for large counts; try a safe cap, then a
+            # single-page fallback, rather than erroring the whole command.
+            n = min(max_results, 25)
+            try:
+                return _fetch(n)
+            except Exception:  # noqa: BLE001
+                if n <= 10:
+                    raise
+                return _fetch(10)
 
         return self._retry_ddg(_call, self.retries, self.retry_delay)
 

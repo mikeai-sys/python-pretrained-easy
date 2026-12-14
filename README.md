@@ -29,6 +29,7 @@ The npm package is a thin wrapper: on first install it bootstraps an isolated Py
   - [`ppte rag`](#ppte-rag)
   - [`ppte img`](#ppte-img)
 - [Configuration reference](#configuration-reference)
+- [Self-hosted search (SearXNG)](#self-hosted-search-searxng)
 - [Hardware detection](#hardware-detection)
 - [Publishing (for maintainers)](#publishing-for-maintainers)
 - [License](#license)
@@ -176,7 +177,7 @@ ppte fetch URL1 URL2 ... [--file urls.txt] [--type text|image|video] [--limit N]
 | `URL1 URL2 ...` | URLs to crawl (positional) | `ppte fetch https://a.com https://b.com` |
 | `-f, --file` | Read URLs from a file, one per line | `-f urls.txt` |
 | `--type` | Dataset type: `text`, `image`, or `video` | `--type text` |
-| `--limit` | Max URLs to process from the input | `--limit 50` |
+| `--limit` | Max URLs to process (default: all provided) | `--limit 50` |
 | `--raw` | Collect + structure page data only, no model | `--raw` |
 | `--no-parse` | With `--raw`: dump flat text | `--no-parse` |
 | `--no-train` | Skip fine-tuning | `--no-train` |
@@ -219,7 +220,7 @@ ppte links "https://news.example.com" --same-domain --out same-site.txt
 
 ### `ppte run`
 
-Run the autonomous self-improve loop: generate tasks → solve with the local model → evaluate → remember good examples → fine-tune.
+Run the autonomous self-improve loop: the agent picks its own search queries and crawls them, solves each task with the local model (calling registered `web_search`/`fetch_url` tools), evaluates, remembers good examples, and fine-tunes.
 
 ```
 ppte run [--iterations N]
@@ -323,7 +324,7 @@ ppte config            # interactive setup (pick provider, paste keys)
 ppte config --show     # print current provider + key status
 ```
 
-Supported providers: `duckduckgo` (no key needed), `brave`, `serpapi`, `google`, `searlo`. Keys are saved to `.env` as `PPTE_SEARCH_PROVIDER` + the provider's key vars.
+Supported providers: `searxng` (default, self-hosted, no key needed), `duckduckgo` (built-in, no key), `brave`, `serpapi`, `google`, `searlo`. Keys are saved to `.env` as `PPTE_SEARCH_PROVIDER` + the provider's key vars.
 
 #### How to set API keys
 
@@ -350,6 +351,7 @@ Output shows the active provider and whether each key is `set` or `MISSING`.
 
 | Provider | Key needed | Env var saved | How to get the key |
 |---|---|---|---|
+| `searxng` | none (self-hosted) | — | run the bundled `searxng/` locally — [see below](#self-hosted-search-searxng) |
 | `duckduckgo` | none | — | built-in, no key |
 | `brave` | Brave Search API key | `BRAVE_API_KEY` | https://api.search.brave.com |
 | `serpapi` | SerpAPI key | `SERPAPI_KEY` | https://serpapi.com |
@@ -364,8 +366,48 @@ export BRAVE_API_KEY=your_key_here
 ppte config --show   # confirm both are set
 ```
 
-> **No key needed for basic use.** The default provider `duckduckgo` works out of the
-> box with zero configuration — `ppte config` is only required for Brave/SerpAPI/Google/Searlo.
+> **No key needed for basic use.** The default provider `searxng` (a self-hosted
+> SearXNG) aggregates many upstream engines for free — no API keys. `ppte config`
+> is only required for the paid/keyed providers (Brave/SerpAPI/Google/Searlo).
+
+---
+
+### Self-hosted search (SearXNG)
+
+By default `ppte` searches through a local **SearXNG** metasearch engine — no API
+keys, and results are aggregated across many upstream engines instead of scraped
+one at a time. A ready-to-run copy is bundled in `searxng/` (third-party **SearXNG**, AGPL-3.0 licensed; `ppte` itself is Apache-2.0).
+
+**Run it locally (Docker):**
+
+```bash
+cd searxng/container
+cp .env.example .env
+mkdir -p core-config core-data
+cp settings.template.yml core-config/settings.yml   # JSON output already enabled
+docker compose up -d
+curl "http://127.0.0.1:8080/search?q=hello&format=json"
+```
+
+The bundled `settings.template.yml` enables the JSON API
+(`search.formats: [html, json]`) and disables the rate limiter for local use, so
+ppte can query `http://127.0.0.1:8080/search?...&format=json` directly.
+
+**If SearXNG isn't running**, the `searxng` provider fails soft and `ppte` falls
+back automatically to DuckDuckGo (then any keyed provider you configure), so
+every command keeps working.
+
+Elsewhere / per-project overrides go in `config.yaml`:
+
+```yaml
+tools:
+  web_search:
+    provider: searxng
+    searxng:
+      base_url: "http://127.0.0.1:8080"
+      engines: "duckduckgo,google"    # optional; empty = instance default
+      language: "en"
+```
 
 ---
 
@@ -513,6 +555,21 @@ Requires `ppte install img` (or `pip install diffusers ...`). A GPU makes traini
 | `eval_threshold` | `0.7` | Keep examples scoring ≥ this |
 | `train_every` | `8` | Fine-tune after this many good examples |
 | `max_retries` | `2` | Retries per task before discard |
+| `max_tool_steps` | `3` | Max tool calls the actor may make per task |
+
+### `tasks:` — autonomous task generation
+
+The agent picks its own search queries, crawls the results (via `tools.web_search` + `tools.crawl`), and turns each page into concrete tasks with the local model. Falls back to built-in offline tasks if the web yields nothing.
+
+| Key | Default | Description |
+|---|---|---|
+| `use_web` | `true` | Generate tasks from the web; `false` = offline pool only |
+| `seed_topics` | `[]` | Starting queries; empty = built-in defaults |
+| `max_tasks_per_query` | `3` | Tasks synthesized per generated batch |
+| `max_pages_per_query` | `2` | Pages crawled per search query |
+| `derive_queries` | `true` | Expand the query pool from crawled page titles |
+| `static_fallback` | `true` | Use offline seeds when the web yields nothing |
+| `max_chars_per_doc` | `4000` | Page text kept for task synthesis |
 
 ### `finetune:` — LoRA/QLoRA training
 
@@ -575,6 +632,7 @@ Requires `ppte install img` (or `pip install diffusers ...`). A GPU makes traini
 | `download_media` | `true` | Download images / video thumbnails |
 | `caption_from_source` | `true` | Use source-page text for captions (no model) |
 | `max_caption_chars` | `300` | Truncate captions to this length |
+| `auto_cleanup` | `false` | Delete each crawl run after training (text datasets only) |
 
 ### `paths:` — where things live
 

@@ -66,7 +66,7 @@ class Trainer:
         dataset = Dataset.from_list([fmt(e) for e in examples])
 
         model_kwargs: dict = {"device_map": self.actor_model.device}
-        if ft.get("method", "qlora") == "qlora":
+        if ft.get("method", "lora") == "qlora":
             from transformers import BitsAndBytesConfig
 
             model_kwargs["quantization_config"] = BitsAndBytesConfig(

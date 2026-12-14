@@ -20,3 +20,10 @@ urls.txt
 npm/.venv/
 npm/python/
 npm/urls.txt
+
+# SearXNG ships in-repo as the search backend, but not its nested git history
+# or docker runtime artifacts (core-config holds a local secret_key).
+searxng/.git/
+searxng/container/core-config/
+searxng/container/core-data/
+searxng/container/.env

@@ -22,7 +22,7 @@ class LocalModel:
         sec = config.raw.get(section, {})
         self.model_id: str = sec.get("model_id") or config.get("actor", "model_id")
         self.device: str = sec.get("device", "auto")
-        self.load_in_4bit: bool = sec.get("load_in_4bit", True)
+        self.load_in_4bit: bool = sec.get("load_in_4bit", False)
         self.max_new_tokens: int = sec.get("max_new_tokens", 512)
         self.temperature: float = sec.get("temperature", 0.7)
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id)
@@ -63,4 +63,3 @@ class LocalModel:
         torch.cuda.empty_cache()
         self.model = self._load()
         self.model = PeftModel.from_pretrained(self.model, adapter_path)
-        self.model = self.model.merge_and_unload() if False else self.model

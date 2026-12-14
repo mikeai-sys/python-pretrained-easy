@@ -20,6 +20,20 @@ loop:
   eval_threshold: 0.7     # keep examples scoring >= this
   train_every: 8          # fine-tune after this many good examples
   max_retries: 2          # retries per task before discard
+  max_tool_steps: 3       # max tool calls the actor may make while solving a task
+
+# Autonomous task generation: the agent picks its own search queries, crawls the
+# results via tools.web_search + tools.crawl, and turns each page into concrete
+# tasks with the local model. Falls back to built-in offline tasks if web
+# collection yields nothing.
+tasks:
+  use_web: true           # false = only use the built-in offline task pool
+  seed_topics: []         # starting queries; empty = built-in defaults
+  max_tasks_per_query: 3  # tasks synthesized per generated batch
+  max_pages_per_query: 2  # pages crawled per search query
+  derive_queries: true     # expand the query pool from crawled page titles
+  static_fallback: true    # use offline seeds when the web yields nothing
+  max_chars_per_doc: 4000  # page text kept for task synthesis
 
 finetune:
   method: "lora"          # "lora" (GPU/CPU) or "qlora" (4bit, needs CUDA GPU)
@@ -35,7 +49,7 @@ finetune:
 tools:
   web_search:
     enabled: true
-    provider: "duckduckgo"   # duckduckgo | brave | serpapi | google | searlo
+    provider: "searxng"      # searxng (self-hosted, no key) | duckduckgo | brave | serpapi | google | searlo
     api_key_env: "SEARCH_API_KEY"   # generic fallback for brave/serpapi
     brave_api_key_env: "BRAVE_API_KEY"
     serpapi_api_key_env: "SERPAPI_KEY"
@@ -43,6 +57,11 @@ tools:
     retries: 3               # DuckDuckGo rate-limits aggressively; back off and retry
     retry_delay: 5
     backend: "html"           # "html" avoids DDG's throttled JSON endpoint; "auto" uses JSON
+    searxng:                  # self-hosted metasearch — see README "Self-hosted search (SearXNG)"
+      base_url: "http://127.0.0.1:8080"   # your local SearXNG instance
+      engines: ""             # optional comma list to restrict engines; empty = instance default
+      categories: ""          # "general" (text) is set automatically for image search
+      language: ""            # e.g. "en"
     google:                  # only needed when provider: "google"
       api_key_env: "GOOGLE_API_KEY"
       cse_id_env: "GOOGLE_CSE_ID"
@@ -62,11 +81,11 @@ tools:
     timeout: 20000
 
 # Autonomous web data collection: search real topics, crawl, build a local
-# training dataset, then DELETE the crawled data after training.
+# training dataset (text -> train; image/video -> dataset only).
 data_collection:
   enabled: false
   queries: []                # e.g. ["how transformers work", "pytorch lora fine-tuning"]
-  dataset_type: "text"       # text | image | video
+  dataset_type: "text"       # text (train) | image | video (dataset only, no training)
   max_results_per_query: 10
   examples_per_doc: 2
   max_chars_per_doc: 4000
@@ -75,8 +94,9 @@ data_collection:
   download_media: true       # download images; for video, download thumbnails only
   caption_from_source: true  # image captions: use source-page text (no model needed)
   max_caption_chars: 300     # truncate captions to this length
-  # Crawl data is kept on disk after training. Use `python -m src.main --delete`
-  # to remove it when you no longer need it.
+  auto_cleanup: false        # true = delete each crawl run after it trains (text only)
+  # Crawl data is kept on disk after training. Remove it with `ppte delete`
+  # (one run: `ppte delete run_<id>`; all: `ppte delete`).
 
 paths:
   memory: "data/memory.jsonl"

@@ -5,7 +5,6 @@ from __future__ import annotations
 from src.config import Config
 from src.agent.memory import Memory
 from src.agent.core import Actor, ToolRegistry
-from src.agent.data_collector import DataCollector
 from src.tasks.generator import TaskGenerator
 
 
@@ -16,8 +15,9 @@ class SelfImprovingAgent:
     loaded lazily — image/video crawls and data cleanup never touch it.
 
     Optional web data collection (search + crawl + synthesize dataset) can feed
-    the loop, and the crawled data is deleted from disk once training has consumed
-    it (via ``--delete``).
+    the loop. Crawled data is deleted after training only when
+    ``data_collection.auto_cleanup`` is true; otherwise remove runs manually with
+    ``ppte delete``.
     """
 
     def __init__(self, config: Config) -> None:
@@ -25,6 +25,10 @@ class SelfImprovingAgent:
         self.memory = Memory(config.get("paths", "memory", default="data/memory.jsonl"))
         self.tools = ToolRegistry(config)
         self.tasks = TaskGenerator(config)
+        # Import the collector lazily so importing/using the web tools (search,
+        # render, links) doesn't require the crawler stack (beautifulsoup4).
+        from src.agent.data_collector import DataCollector
+
         # Collector is created without a model; attached only when text synthesis
         # (which needs the model) is actually requested.
         self.collector = DataCollector(config, None)
@@ -53,9 +57,10 @@ class SelfImprovingAgent:
             self.actor_model if not judge_cfg.get("model_id") else LocalModel(self.config, "judge")
         )
         self.evaluator = Evaluator(self.judge_model)
-        self.actor = Actor(self.actor_model, self.tools)
+        self.actor = Actor(self.actor_model, self.tools, self.config)
         self.trainer = Trainer(self.config, self.memory, self.actor_model)
         self.collector.model = self.actor_model
+        self.tasks.model = self.actor_model
         self._model_ready = True
 
     def run(self, iterations: int | None = None) -> None:
@@ -64,13 +69,20 @@ class SelfImprovingAgent:
         crawl_runs: list[str] = []
 
         if dc.get("enabled") and dc.get("queries"):
-            self._ensure_model()
+            dtype = dc.get("dataset_type", "text")
+            # Only text collection feeds the training loop (it needs the model to
+            # synthesize (instruction, response) pairs). image/video just save a
+            # dataset to disk, so don't load the model or touch memory for them.
+            if dtype == "text":
+                self._ensure_model()
             for q in dc["queries"]:
-                examples, run_id = self.collector.collect(q, dataset_type=dc.get("dataset_type", "text"))
-                for ex in examples:
-                    self.memory.add(ex["task"], ex["solution"], 1.0, ex.get("meta"))
+                examples, run_id = self.collector.collect(q, dataset_type=dtype)
+                if dtype == "text":
+                    for ex in examples:
+                        self.memory.add(ex["task"], ex["solution"], 1.0, ex.get("meta"))
                 crawl_runs.append(run_id)
-            self.trainer.maybe_train(force=True)
+            if dtype == "text":
+                self.trainer.maybe_train(force=True)
 
         self._ensure_model()
         for i in range(iterations):
@@ -110,7 +122,7 @@ class SelfImprovingAgent:
             self.trainer.maybe_train(force=True)
         else:
             print(
-                f"[crawl] dataset '{dataset_type}' saved @ runs/{run_id} "
+                f"[crawl] dataset '{dataset_type}' saved @ {self.collector.root / run_id} "
                 f"({len(examples)} items); training skipped."
             )
 
@@ -136,7 +148,7 @@ class SelfImprovingAgent:
             self.trainer.maybe_train(force=True)
         else:
             print(
-                f"[fetch] dataset '{dataset_type}' saved @ runs/{run_id} "
+                f"[fetch] dataset '{dataset_type}' saved @ {self.collector.root / run_id} "
                 f"({len(examples)} items); training skipped."
             )
 

@@ -1,0 +1,2 @@
+granian==2.8.10
+granian[pname]==2.8.10

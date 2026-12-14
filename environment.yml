@@ -1,0 +1,13 @@
+name: ppte
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - flake8
+      - pyyaml>=6.0
+      - requests>=2.31
+      - beautifulsoup4>=4.12
+      - lxml>=5.0
+      - duckduckgo_search>=5.0

@@ -46,9 +46,12 @@ def cmd_fetch(args) -> None:
         print("error: provide URLs or --file urls.txt")
         return
     agent = SelfImprovingAgent(_load(args.config))
+    # Default to processing every URL you provided; --limit caps it. (Without
+    # this it silently fell back to tools.crawl.max_pages = 5.)
+    limit = args.limit if args.limit is not None else len(urls)
     agent.fetch_train(
         urls, train=not args.no_train, dataset_type=args.type,
-        raw=args.raw, parsed=not args.no_parse, limit=args.limit,
+        raw=args.raw, parsed=not args.no_parse, limit=limit,
     )
 
 
@@ -68,6 +71,97 @@ def cmd_run(args) -> None:
 
     agent = SelfImprovingAgent(_load(args.config))
     agent.run(iterations=args.iterations)
+
+
+def _query_variants(query: str) -> list[str]:
+    base = query.strip()
+    variants = [base, f"{base} tutorial", f"{base} examples", f"{base} explained", f"{base} guide"]
+    seen: set[str] = set()
+    out: list[str] = []
+    for v in variants:
+        if v.lower() not in seen:
+            seen.add(v.lower())
+            out.append(v)
+    return out
+
+
+def _merged_search(searcher, query: str, max_results: int) -> list[dict]:
+    """Reach a larger result count by trying a few query variants and merging
+    (deduped by URL). A single metasearch query tops out fast, so variants widen
+    the pool. Fails soft per-variant and pauses briefly to stay polite.
+    """
+    import time
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    for i, q in enumerate(_query_variants(query)):
+        if len(out) >= max_results:
+            break
+        if i and getattr(searcher, "retry_delay", 0):
+            time.sleep(min(searcher.retry_delay, 2.0))
+        try:
+            batch = searcher.search(q, max_results)
+        except Exception as exc:  # noqa: BLE001 - skip a failed variant, keep going
+            print(f"[search] variant {q!r} failed: {exc}", file=sys.stderr)
+            continue
+        for r in (batch or []):
+            url = r.get("url")
+            if url and url not in seen:
+                seen.add(url)
+                out.append(r)
+    return out[:max_results]
+
+
+def cmd_search(args) -> None:
+    """One-off web search. `-c` = classic (title/url/snippet), `-urls` = URLs only."""
+    from src.agent.tools.web_search import WebSearch
+
+    config = _load(args.config)
+    sec = config.raw.get("tools", {}).get("web_search", {})
+    max_results = args.limit or sec.get("max_results", 10)
+
+    query, mode = None, "classic"
+    if args.urls is not None:
+        query, mode = args.urls, "urls"
+    elif args.classic is not None:
+        query, mode = args.classic, "classic"
+    elif args.query is not None:
+        query = args.query
+    if not query:
+        print('error: give a query, e.g.  ppte search -c "machine learning"')
+        return
+
+    searcher = WebSearch(config)
+    try:
+        results = (
+            _merged_search(searcher, query, max_results)
+            if args.merge_variants
+            else searcher.search(query, max_results)
+        )
+    except Exception as exc:  # noqa: BLE001 - never crash the CLI on a search failure
+        print(f"[search] failed ({searcher.provider}): {exc}", file=sys.stderr)
+        print("[search] if using the searxng provider, start it — see README "
+              "'Self-hosted search (SearXNG)'. Or run `ppte config` to pick a provider.",
+              file=sys.stderr)
+        return
+
+    if mode == "urls":
+        urls = [r.get("url") for r in results if r.get("url")]
+        for u in urls:
+            print(u)
+        if not urls:
+            print(f"[search] no results (provider={searcher.provider}, query={query!r})",
+                  file=sys.stderr)
+    else:
+        print(f"[search] provider={searcher.provider} query={query!r} -> {len(results)} result(s)")
+        for i, r in enumerate(results, 1):
+            title = (r.get("title") or "").strip()
+            url = r.get("url") or ""
+            snippet = (r.get("snippet") or r.get("content") or "").strip()
+            print(f"\n{i}. {title}")
+            print(f"   {url}")
+            if snippet:
+                print(f"   {snippet[:200]}")
 
 def cmd_train(args) -> None:
     from src.agent import SelfImprovingAgent
@@ -174,6 +268,7 @@ def cmd_help(args) -> None:
 
 # Per-provider env vars the interactive setup will ask for.
 _PROVIDER_KEYS = {
+    "searxng": [],
     "duckduckgo": [],
     "brave": ["BRAVE_API_KEY"],
     "serpapi": ["SERPAPI_KEY"],
@@ -201,23 +296,31 @@ def _write_env(new_vals: dict[str, str]) -> None:
 def _print_status(args) -> None:
     config = _load(args.config)
     sec = config.raw.get("tools", {}).get("web_search", {})
-    provider = os.environ.get("PPTE_SEARCH_PROVIDER") or sec.get("provider", "duckduckgo")
+    provider = os.environ.get("PPTE_SEARCH_PROVIDER") or sec.get("provider", "searxng")
     g = sec.get("google", {})
     sl = sec.get("searlo", {})
     env_map = {
+        "searxng": [],
         "duckduckgo": [],
         "brave": [sec.get("brave_api_key_env", "BRAVE_API_KEY")],
         "serpapi": [sec.get("serpapi_api_key_env", "SERPAPI_KEY")],
         "google": [g.get("api_key_env", "GOOGLE_API_KEY"), g.get("cse_id_env", "GOOGLE_CSE_ID")],
         "searlo": [sl.get("api_key_env", "SEARLO_API_KEY")],
     }
+    keys = env_map.get(provider, [])
     print("== ppte API configuration ==")
     print(f"config file : {args.config}")
     print(f"provider    : {provider}")
-    print("API keys   :")
-    for var in env_map.get(provider, []):
-        status = "set" if os.environ.get(var) else "MISSING"
-        print(f"  - {var}: {status}")
+    if provider == "searxng":
+        base = sec.get("searxng", {}).get("base_url", "http://127.0.0.1:8080")
+        print(f"searxng url : {base} (no API key; start it — see README)")
+    if keys:
+        print("API keys   :")
+        for var in keys:
+            status = "set" if os.environ.get(var) else "MISSING"
+            print(f"  - {var}: {status}")
+    else:
+        print("API keys   : none required for this provider")
     print("\nRun `ppte config` (no flag) to set these interactively.")
 
 
@@ -329,12 +432,12 @@ def cmd_config(args) -> None:
         _print_status(args)
         return
 
-    providers = ["duckduckgo", "brave", "serpapi", "google", "searlo"]
+    providers = ["searxng", "duckduckgo", "brave", "serpapi", "google", "searlo"]
     print("== ppte API setup ==")
     print("Select a search provider:")
     for i, p in enumerate(providers, 1):
         print(f"  {i}) {p}")
-    choice = input("Provider [1-4, default 1]: ").strip()
+    choice = input(f"Provider [1-{len(providers)}, default 1]: ").strip()
     try:
         idx = (int(choice) - 1) if choice else 0
     except ValueError:
@@ -385,6 +488,13 @@ Collect data from the web
   ppte fetch -f urls.txt --limit 50 --no-train   Crawl up to 50 URLs from a file
   ppte links https://blog.com/sitemap.xml --out urls.txt   Extract article URLs
   ppte links https://site.com --match "ai" --same-domain  Filter links by regex/domain
+
+Web search
+----------
+  ppte search -c "how do transformers work"   Classic search: numbered title / url / snippet
+  ppte search -urls "how do transformers work"  URLs only (one per line; pipe into fetch -f)
+  ppte search -c "pytorch lora" -n 20            Limit to 20 results
+  ppte search -urls "pytorch lora" -n 200 --merge-variants   Merge variants to reach 200
 
 Self-improving loop (training)
 ------------------------------
@@ -466,6 +576,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--match", default=None, help="Keep only URLs matching this regex.")
     p.add_argument("--same-domain", action="store_true", help="Keep only same-domain links.")
     p.set_defaults(func=cmd_links)
+
+    p = sub.add_parser("search", parents=[parent],
+                       help="One-off web search (uses tools.web_search.provider).")
+    p.add_argument("-c", dest="classic", default=None, metavar="QUERY",
+                   help="Classic search: numbered title / url / snippet.")
+    p.add_argument("-urls", "--urls", dest="urls", default=None, metavar="QUERY",
+                   help="Search and print only the result URLs, one per line.")
+    p.add_argument("-n", "-l", "--limit", dest="limit", type=int, default=None,
+                   help="Max results (default: tools.web_search.max_results).")
+    p.add_argument("query", nargs="?", default=None,
+                   help="Query to search (default output = classic).")
+    p.add_argument("--merge-variants", action="store_true",
+                   help="Try several query variants and merge (deduped) to reach --limit.")
+    p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("run", parents=[parent], help="Run the autonomous self-improve loop.")
     p.add_argument("--iterations", type=int, default=None)
